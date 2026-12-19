@@ -17,10 +17,18 @@ HTTP  :3000/audio/<sn>             live audio (ADTS AAC)      ← and this, next
 HTTP  :3000/talkback/<sn>          POST ADTS AAC to speaker   ← bundled go2rtc backchannel (loopback only)
 HTTP  :3000/snapshot/<sn>          a JPEG still
 HTTP  :3000/clip/<sn>              the latest detection's recording, as an mp4 (HomeBase 2)
-HTTP  :3000/recordings/<sn>        a camera's recordings today (HomeBase 3)
+HTTP  :3000/recordings/<sn>        HomeBase 2 archive page or today's HomeBase 3 recordings
 HTTP  :3000/recording/<sn>/<name>  one stored recording, as an mp4
 HTTP  :3000/healthz                which cameras are streaming
 ```
+
+For **HomeBase 2**, build this branch with `docker build -t ha-eufy-sdk-bridge:hb2 .`.
+The Dockerfile builds the pinned [SDK fork](https://github.com/fldc/eufy-sdk/pull/2) and
+uses its recording-page API. Plain `npm ci` still installs the upstream 0.6.0 SDK; for local
+Node development, build the linked fork (`npm ci && npm run build && npm pack`) and run
+`npm install --no-save /path/to/mega-yfue-eufy-sdk-0.6.0.tgz` here after `npm ci`.
+Use the [matching media source](https://github.com/fldc/ha-eufy-sdk/tree/feat/homebase2-recordings).
+Keep the bridge on a trusted network: raw HTTP routes do not implement Home Assistant authentication.
 
 Video is deliberately **not** on the WebSocket: the WS hands back a URL, and _connecting to that URL
 is what starts the camera — disconnecting is what stops it_. There is no "stream is running" flag to

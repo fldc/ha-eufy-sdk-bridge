@@ -5,7 +5,7 @@
 //   HTTP  :PORT/audio/<sn>     live audio (ADTS AAC)          (go2rtc pulls this too)
 //   HTTP  :PORT/snapshot/<sn>  a JPEG still
 //   HTTP  :PORT/clip/<sn>      the latest detection's recording, as an mp4 (HomeBase 2)
-//   HTTP  :PORT/recordings/<sn>          a camera's recordings today (HomeBase 3)
+//   HTTP  :PORT/recordings/<sn>          a HomeBase 2 archive page or today's HomeBase 3 recordings
 //   HTTP  :PORT/recording/<sn>/<name>    one stored recording, as an mp4
 //   HTTP  :PORT/healthz        liveness + auth state + which cameras are streaming
 //

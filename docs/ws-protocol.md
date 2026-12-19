@@ -644,6 +644,14 @@ that push, then keeps the clip until the next one. It answers 404 on a camera wi
 since the bridge started, and 502 with the SDK's `reason` when the download fails. An H.265 recording is
 muxed with the `hev1` tag.
 
+On **HomeBase 2** (T8010), `GET /recordings/<sn>` returns `archive: true`, `recordings` and an
+optional `next` cursor. Request `?before=<next>` for older clips. Each read covers up to 20 station
+rows, filtered to the requested camera after paging, so a page may be empty but still have `next`.
+The cursor is a 14-digit station-local time. Preserve `name` (including any `h264_` or `h265_`
+prefix) and `cipherId` in `GET /recording/<sn>/<name>.mp4?cipher=<cipherId>`. When the station
+reports a timezone rule rather than a numeric offset, UTC times are omitted; the name contains
+local time. An archive entry does not guarantee its video or key is still available.
+
 `GET /recordings/<sn>` lists a HomeBase 3 camera's recordings from the station's own
 `history_record_info` table, newest first:
 `{ "recordings": [{ "name": "20260101120041", "cipherId": 0, "start": "2026-01-01T18:00:41.000Z", "end": "…", "frames": 652, "trigger": 4 }] }`.

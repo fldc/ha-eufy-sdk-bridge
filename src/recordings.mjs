@@ -1,10 +1,10 @@
-// The recordings a HomeBase 3 keeps for each camera. The station lists them in its own
+// HomeBase 2 uses a dated archive query (see below). HomeBase 3 lists recordings in its own
 // `history_record_info` table, which its direct read answers with the current day's rows only;
 // `downloadRecording` fetches one by name over the station's P2P session without waking the camera, and
 // the bundled ffmpeg muxes it into an mp4 (see clip.mjs). Older recordings stay downloadable by name until
 // the station's storage rolls over (about two weeks on a HomeBase 3).
 //
-//   GET /recordings/<sn>          today's recordings for a camera, newest first, as JSON
+//   GET /recordings/<sn>          stored recordings for a camera, newest first, as JSON
 //   GET /recording/<sn>/<name>    one recording, as an mp4
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -12,6 +12,42 @@ import path from "node:path";
 import { muxMp4 } from "./clip.mjs";
 
 const STAMP = /^\d{14}$/;
+const RECORDING_NAME = /^(?:h26[45]_)?(\d{14})$/;
+const PAGE_SIZE = 20;
+
+/** A station-local cursor, independent of the codec prefix, camera or whether the event has video. */
+function rowTime(row) {
+  const time = row?.start_time?.replace?.(/\D/g, "");
+  return STAMP.test(time) ? time : undefined;
+}
+
+/**
+ * A T8010 can ignore a full table read yet answer a dated page. Dates are local to the station;
+ * the exclusive upper bound covers today even when the station is a day ahead of UTC. Page across
+ * all cameras before filtering: the last row may belong to another camera or have no clip.
+ */
+async function homeBase2Page(eufy, stationSn, sn, before) {
+  const endDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10).replaceAll("-", "");
+  const rows = await eufy.readStationRecordPage(stationSn, {
+    startDate: "20150101",
+    endDate,
+    startTime: before ?? "0",
+    count: PAGE_SIZE,
+    timeoutMs: 12000,
+  });
+  const clips = new Map();
+  let oldest;
+  for (const row of rows) {
+    const time = rowTime(row);
+    if (time && (!oldest || time < oldest)) oldest = time;
+    if (row?.device_sn !== sn || (before && time >= before)) continue;
+    const rec = recordingOf(row);
+    if (rec) clips.set(rec.name, rec);
+  }
+  const recordings = [...clips.values()].sort((a, b) => b.name.slice(-14).localeCompare(a.name.slice(-14))).map(listed);
+  const next = rows.length >= PAGE_SIZE && (!before || oldest < before) ? oldest : undefined;
+  return { recordings, next, archive: true };
+}
 
 /**
  * A HomeBase 3 `storage_path`: `/zx/<volume>/CameraNN/<yyyyMM>/<name>/<name>.zxvideo`. The volume is
@@ -58,14 +94,15 @@ export function stampTime(stamp, zone) {
  */
 export function recordingOf(row) {
   const r = row?.payload ?? row;
-  const name = r?.storage_path ? path.posix.parse(r.storage_path).name : undefined;
-  if (!r?.device_sn || !STAMP.test(name ?? "") || !(r.frame_num > 0)) return undefined;
+  const name = typeof r?.storage_path === "string" ? path.posix.parse(r.storage_path).name : "";
+  const match = RECORDING_NAME.exec(name);
+  if (!r?.device_sn || !match || !(r.frame_num > 0)) return undefined;
   const cipher = Number(r.cipher_id) || 0;
   return {
     deviceSn: r.device_sn,
     name,
     cipherId: cipher > 0xffffff ? cipher & 0xff : cipher,
-    start: stampTime(name, r.time_zone) ?? stationTime(r.start_time, r.time_zone),
+    start: stampTime(match[1], r.time_zone) ?? stationTime(r.start_time, r.time_zone),
     end: stationTime(r.end_time, r.time_zone),
     frames: r.frame_num,
     trigger: r.trigger_type,
@@ -252,12 +289,18 @@ export function createRecordings(ctx) {
   }
 
   /** `{ recordings }` for `sn`, or `{ status, error }`. */
-  async function listRecordings(sn) {
+  async function listRecordings(sn, before) {
+    if (before != null && !STAMP.test(before)) return { status: 400, error: "invalid recording cursor" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
     const stationSn = await stationOf(sn, found.device);
     if (!stationSn) return { status: 404, error: "no station for this device" };
     try {
+      if (stationSn.startsWith("T8010")) {
+        const read = () => homeBase2Page(eufy, stationSn, sn, before);
+        return await (ctx.withDbLock ? ctx.withDbLock(read) : read());
+      }
+      if (before != null) return { status: 400, error: "station does not support archive pages" };
       const list = (await stationRecordings(stationSn)).get(sn) ?? [];
       return { recordings: list.map(listed) };
     } catch (e) {
@@ -268,7 +311,7 @@ export function createRecordings(ctx) {
 
   /** One recording of `sn` as `{ mp4 }`, or `{ status, error, reason? }`. */
   async function recordingMp4(sn, name, { cipherId = 0 } = {}) {
-    if (!STAMP.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
+    if (!RECORDING_NAME.test(name)) return { status: 400, error: "invalid recording name" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
     let snap;
