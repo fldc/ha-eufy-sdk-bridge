@@ -17,10 +17,16 @@ HTTP  :3000/audio/<sn>             live audio (ADTS AAC)      ← and this, next
 HTTP  :3000/talkback/<sn>          POST ADTS AAC to speaker   ← bundled go2rtc backchannel (loopback only)
 HTTP  :3000/snapshot/<sn>          a JPEG still
 HTTP  :3000/clip/<sn>              the latest detection's recording, as an mp4 (HomeBase 2)
-HTTP  :3000/recordings/<sn>        a camera's recordings today (HomeBase 3)
+HTTP  :3000/recordings/<sn>        HomeBase 2 archive page or today's HomeBase 3 recordings
 HTTP  :3000/recording/<sn>/<name>  one stored recording, as an mp4
+HTTP  :3000/recording-thumbnail/<sn>/<name>.jpg  a listed HomeBase 2 preview
 HTTP  :3000/healthz                which cameras are streaming
 ```
+
+HomeBase 2 archive browsing requires an SDK with `readStationRecordPage`. With an older SDK,
+the bridge keeps the existing table read. See [recording routes](./docs/ws-protocol.md) for paging.
+Clients may opt into progressive H.264/AAC playback with `X-Eufy-Progressive: 1`; the default
+response remains a complete, seekable file.
 
 Video is deliberately **not** on the WebSocket: the WS hands back a URL, and _connecting to that URL
 is what starts the camera — disconnecting is what stops it_. There is no "stream is running" flag to

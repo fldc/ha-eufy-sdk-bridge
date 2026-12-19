@@ -1,17 +1,60 @@
-// The recordings a HomeBase 3 keeps for each camera. The station lists them in its own
+// HomeBase 2 uses a dated archive query (see below). HomeBase 3 lists recordings in its own
 // `history_record_info` table, which its direct read answers with the current day's rows only;
 // `downloadRecording` fetches one by name over the station's P2P session without waking the camera, and
 // the bundled ffmpeg muxes it into an mp4 (see clip.mjs). Older recordings stay downloadable by name until
 // the station's storage rolls over (about two weeks on a HomeBase 3).
 //
-//   GET /recordings/<sn>          today's recordings for a camera, newest first, as JSON
+//   GET /recordings/<sn>          stored recordings for a camera, newest first, as JSON
 //   GET /recording/<sn>/<name>    one recording, as an mp4
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { muxMp4 } from "./clip.mjs";
+import { progressiveRecording } from "./progressive-recording.mjs";
 
 const STAMP = /^\d{14}$/;
+const RECORDING_NAME = /^(?:h26[45]_)?(\d{14})$/;
+const PAGE_SIZE = 20;
+
+/** A station-local cursor, independent of the codec prefix, camera or whether the event has video. */
+function rowTime(row) {
+  const time = typeof row?.start_time === "string" ? row.start_time.replace(/\D/g, "") : "";
+  return STAMP.test(time) ? time : undefined;
+}
+
+/**
+ * A T8010 can ignore a full table read yet answer a dated page. Dates are local to the station;
+ * the exclusive upper bound covers today even when the station is a day ahead of UTC. Page across
+ * all cameras before filtering: the last row may belong to another camera or have no clip.
+ */
+async function homeBase2Page(eufy, stationSn, sn, before, rememberCover, signal, canReconnect) {
+  const endDate = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10).replaceAll("-", "");
+  const rows = await eufy.readStationRecordPage(stationSn, {
+    startDate: "20150101",
+    endDate,
+    startTime: before ?? undefined,
+    count: PAGE_SIZE,
+    timeoutMs: 12000,
+    signal,
+    canReconnect,
+  });
+  const clips = new Map();
+  let oldest;
+  for (const entry of rows) {
+    const row = entry?.payload ?? entry;
+    const time = rowTime(row);
+    if (time && (!oldest || time < oldest)) oldest = time;
+    if (row?.device_sn !== sn || (before && (!time || time >= before))) continue;
+    const rec = recordingOf(row);
+    if (!rec) continue;
+    const item = listed(rec);
+    if (rememberCover(stationSn, sn, rec, row)) item.thumbnail = true;
+    clips.set(rec.name, item);
+  }
+  const recordings = [...clips.values()].sort((a, b) => b.name.slice(-14).localeCompare(a.name.slice(-14)));
+  const next = rows.length >= PAGE_SIZE && (!before || oldest < before) ? oldest : undefined;
+  return { recordings, next, archive: true };
+}
 
 /**
  * A HomeBase 3 `storage_path`: `/zx/<volume>/CameraNN/<yyyyMM>/<name>/<name>.zxvideo`. The volume is
@@ -58,14 +101,15 @@ export function stampTime(stamp, zone) {
  */
 export function recordingOf(row) {
   const r = row?.payload ?? row;
-  const name = r?.storage_path ? path.posix.parse(r.storage_path).name : undefined;
-  if (!r?.device_sn || !STAMP.test(name ?? "") || !(r.frame_num > 0)) return undefined;
+  const name = typeof r?.storage_path === "string" ? path.posix.parse(r.storage_path).name : "";
+  const match = RECORDING_NAME.exec(name);
+  if (!r?.device_sn || !match || !(r.frame_num > 0)) return undefined;
   const cipher = Number(r.cipher_id) || 0;
   return {
     deviceSn: r.device_sn,
     name,
     cipherId: cipher > 0xffffff ? cipher & 0xff : cipher,
-    start: stampTime(name, r.time_zone) ?? stationTime(r.start_time, r.time_zone),
+    start: stampTime(match[1], r.time_zone) ?? stationTime(r.start_time, r.time_zone),
     end: stationTime(r.end_time, r.time_zone),
     frames: r.frame_num,
     trigger: r.trigger_type,
@@ -94,6 +138,41 @@ export function createRecordings(ctx) {
    * `at` is when the list was read.
    */
   const snapshots = new Map();
+
+  // Only serve covers the station listed for this camera. Never accept a path from the browser.
+  // Keep the most recently listed pages in memory, including any in-flight JPEG reads.
+  const covers = new Map();
+  function rememberCover(stationSn, sn, rec, row) {
+    const key = `${sn}/${rec.name}`;
+    const prior = covers.get(key);
+    covers.delete(key);
+    const match = /^\/media\/mmcblk0p1\/Camera(\d{2})\/(?:h26[45]_)?(\d{14})\.dat$/.exec(row.storage_path);
+    if (!match) return false;
+    const file = `/media/mmcblk0p1/video/${match[2]}_c${match[1]}.jpg`;
+    if (row.thumb_path !== file) return false;
+    const same = prior?.stationSn === stationSn && prior.file === file;
+    covers.set(key, same ? prior : { stationSn, file });
+    if (covers.size > 128) covers.delete(covers.keys().next().value);
+    return true;
+  }
+
+  async function recordingThumbnail(sn, name) {
+    if (!RECORDING_NAME.test(name)) return undefined;
+    const item = covers.get(`${sn}/${name}`);
+    if (!item || item.retryAfter > Date.now()) return undefined;
+    if (item.jpeg) return item.jpeg;
+    item.pending ??= ctx.withDbLock(async () => {
+      try {
+        const jpeg = await ctx.readRecordingImage(item.stationSn, item.file);
+        if (jpeg?.length <= 256 * 1024 && jpeg[0] === 0xff && jpeg[1] === 0xd8) item.jpeg = jpeg;
+        return item.jpeg;
+      } finally {
+        if (!item.jpeg) item.retryAfter = Date.now() + 30_000;
+        item.pending = undefined;
+      }
+    });
+    return item.pending;
+  }
   /** Per station, the list read in progress, shared by every caller. */
   const reads = new Map();
   /** Per station, when a download last started a list read of its own. */
@@ -251,13 +330,37 @@ export function createRecordings(ctx) {
     }
   }
 
+  const pendingPages = new Map();
+
+  // Live feeds can use a separate SDK client. Only the bridge sees all of them.
+  const canReconnect = () => !ctx.state.streaming.size && !ctx.state.activeStreams.size;
+
+  function archivePage(stationSn, sn, before) {
+    const key = `${stationSn}/${sn}/${before ?? ""}`;
+    if (pendingPages.has(key)) return pendingPages.get(key);
+    // HA stops waiting after 30s. Include time queued behind thumbnails and other DB reads.
+    const signal = AbortSignal.timeout(28000);
+    const read = () => {
+      signal.throwIfAborted();
+      return homeBase2Page(eufy, stationSn, sn, before, rememberCover, signal, canReconnect);
+    };
+    const page = (ctx.withDbLock ? ctx.withDbLock(read) : read()).finally(() => pendingPages.delete(key));
+    pendingPages.set(key, page);
+    return page;
+  }
+
   /** `{ recordings }` for `sn`, or `{ status, error }`. */
-  async function listRecordings(sn) {
+  async function listRecordings(sn, before) {
+    if (before != null && !STAMP.test(before)) return { status: 400, error: "invalid recording cursor" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
     const stationSn = await stationOf(sn, found.device);
     if (!stationSn) return { status: 404, error: "no station for this device" };
     try {
+      if (stationSn.startsWith("T8010") && typeof eufy.readStationRecordPage === "function") {
+        return await archivePage(stationSn, sn, before);
+      }
+      if (before != null) return { status: 400, error: "station does not support archive pages" };
       const list = (await stationRecordings(stationSn)).get(sn) ?? [];
       return { recordings: list.map(listed) };
     } catch (e) {
@@ -266,33 +369,56 @@ export function createRecordings(ctx) {
     }
   }
 
-  /** One recording of `sn` as `{ mp4 }`, or `{ status, error, reason? }`. */
-  async function recordingMp4(sn, name, { cipherId = 0 } = {}) {
-    if (!STAMP.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
+  /** One recording as `{ mp4 }`, `{ streamed: true }`, or `{ status, error, reason? }`. */
+  async function recordingMp4(sn, name, { cipherId = 0, progressive } = {}) {
+    const startedAt = performance.now();
+    if (!RECORDING_NAME.test(name)) return { status: 400, error: "invalid recording name" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
     let snap;
+    let stationSn;
     try {
-      const stationSn = await stationOf(sn, found.device);
+      stationSn = await stationOf(sn, found.device);
       if (stationSn) snap = await snapshotFor(stationSn);
     } catch (e) {
       log(`/recording ${sn} ${name}: finding its station failed: ${e?.message ?? e}`);
     }
+    const stream =
+      progressive && stationSn?.startsWith("T8010") && !name.startsWith("h265_")
+        ? progressiveRecording(progressive, startedAt, log)
+        : undefined;
     try {
-      const clip = await downloadAt(found.cam, snap, sn, name, cipherId);
+      const clip = stream
+        ? await found.cam.downloadRecording({
+            recording: name,
+            cipherId,
+            onFrame: stream.onFrame,
+            signal: stream.signal,
+          })
+        : await downloadAt(found.cam, snap, sn, name, cipherId);
+      const downloaded = performance.now();
+      if (stream && (await stream.finish())) return { streamed: true };
+      if (stream?.signal.aborted) return { status: 502, error: "player disconnected" };
+      if (stream) log("recording: using complete MP4 before first output");
       const file = path.join(ctx.eventImageDir, `recording-${sn}-${name}-${randomUUID()}.mp4`); // one per request
       const mp4 = await muxToBuffer(clip, file);
       log(
         `/recording ${sn} ${name}: ${clip.frames} frames, ${clip.missingFrames} missing, ${clip.durationMs} ms` +
           `${clip.codec ? `, ${clip.codec}` : ""}${clip.audio?.length ? ", with audio" : ""}`,
       );
-      return { mp4, clip };
+      return {
+        mp4,
+        clip,
+        timing: `download;dur=${Math.round(downloaded - startedAt)}, mux;dur=${Math.round(performance.now() - downloaded)}`,
+      };
     } catch (e) {
       log(`/recording ${sn} ${name} failed: ${e?.message ?? e}`);
       if (e?.reason === "no-data") return { status: 404, error: String(e.message), reason: e.reason };
       return e?.reason
         ? { status: 502, error: String(e.message), reason: e.reason }
         : { status: 500, error: String(e?.message ?? e) };
+    } finally {
+      stream?.dispose();
     }
   }
 
@@ -306,5 +432,5 @@ export function createRecordings(ctx) {
     }
   }
 
-  return { listRecordings, recordingMp4, stationRecordings, cameraOf, stationOf };
+  return { listRecordings, recordingThumbnail, recordingMp4, stationRecordings, cameraOf, stationOf };
 }

@@ -106,6 +106,7 @@ export function createHttpHandler(ctx) {
     if (kind === "event-image" && sn) return media.eventImage(req, res, route);
     if (kind === "clip" && sn) return media.clip(req, res, route);
     if (kind === "recordings" && sn) return media.recordings(req, res, route);
+    if (kind === "recording-thumbnail" && sn) return media.recordingThumbnail(req, res, route);
     if (kind === "recording" && sn) return media.recording(req, res, route);
     if ((kind === "stream" || kind === "audio") && sn) return stream(req, res, route);
 

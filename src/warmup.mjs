@@ -434,6 +434,16 @@ export function createWarmup(ctx) {
     return { covers: newest, recordCount: records.length, seen };
   }
 
+  /** Read an archive row's own cover under the caller's DB lock, never the latest event. */
+  async function readRecordingImage(stationSn, filePath) {
+    const session = stationSessions().get(stationSn);
+    if (!session?.isConnected) return undefined;
+    const devs = await eufy.getDevices();
+    const station = devs.find((d) => (d.sn ?? d.serialNumber) === stationSn);
+    if (!station) return undefined;
+    return fetchImage(session, filePath, await accountIdOf([station]), p2pDidOf(devs, stationSn));
+  }
+
   /** A station's `p2p_did`, the key a stored image's `eufysecurity:` wrapper is decoded with. */
   function p2pDidOf(devs, stationSn) {
     const d = devs.find((x) => (x.sn ?? x.serialNumber) === stationSn);
@@ -455,9 +465,12 @@ export function createWarmup(ctx) {
       else if (file === filePath && data) undecoded = Buffer.from(data);
     };
     session.on("image", onImage);
-    session.requestImage(filePath, { accountId });
-    for (let i = 0; i < 40 && !images.has(filePath); i++) await sleep(200);
-    session.off?.("image", onImage);
+    try {
+      session.requestImage(filePath, { accountId });
+      for (let i = 0; i < 40 && !images.has(filePath); i++) await sleep(200);
+    } finally {
+      session.off?.("image", onImage);
+    }
     if (!images.has(filePath) && undecoded) {
       const name = filePath.split("/").pop();
       const jpeg = await decodeV8Cover(undecoded, name);
@@ -886,5 +899,6 @@ export function createWarmup(ctx) {
     autoHealEventImage: localEventRefresh ? autoHealEventImage : noop,
     latestTriggerType,
     withDbLock,
+    readRecordingImage,
   };
 }

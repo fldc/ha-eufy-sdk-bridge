@@ -112,27 +112,54 @@ export function createStoredMediaRoutes(ctx) {
     return res.end(clip.mp4);
   }
 
-  // A HomeBase 3 camera's stored recordings: today's list, and any one by name as an mp4 (recordings.mjs).
-  async function recordings(req, res, { sn }) {
-    const out = (await ctx.listRecordings?.(sn)) ?? { status: 404, error: "recordings unavailable" };
+  // A HomeBase 2 archive page or today on HomeBase 3, and one recording as an mp4.
+  async function recordings(req, res, { url, sn }) {
+    const out = (await ctx.listRecordings?.(sn, url.searchParams.get("before"))) ?? {
+      status: 404,
+      error: "recordings unavailable",
+    };
     return json(
       res,
       out.recordings ? 200 : out.status,
-      out.recordings ? { recordings: out.recordings } : { error: out.error },
+      out.recordings ? { recordings: out.recordings, next: out.next, archive: out.archive } : { error: out.error },
     );
+  }
+
+  async function recordingThumbnail(req, res, { url, sn }) {
+    const name = /^\/recording-thumbnail\/[\w-]+\/((?:h26[45]_)?\d{14})\.jpg$/.exec(url.pathname)?.[1];
+    if (!name) return json(res, 400, { error: "invalid thumbnail name" });
+    try {
+      const jpeg = await ctx.recordingThumbnail?.(sn, name);
+      if (!jpeg) return json(res, 404, { error: "thumbnail unavailable" });
+      res.writeHead(200, {
+        "content-type": "image/jpeg",
+        "content-length": jpeg.length,
+        "cache-control": "private, no-store",
+      });
+      return res.end(jpeg);
+    } catch {
+      return json(res, 502, { error: "thumbnail read failed" });
+    }
   }
 
   async function recording(req, res, { url, sn }) {
     const name = url.pathname.split("/")[3]?.replace(/\.mp4$/, "") ?? "";
     const cipherId = Number(url.searchParams.get("cipher")) || 0;
-    const out = (await ctx.recordingMp4?.(sn, name, { cipherId })) ?? {
+    const progressive = req.method === "GET" && req.headers["x-eufy-progressive"] === "1" ? res : undefined;
+    const out = (await ctx.recordingMp4?.(sn, name, { cipherId, progressive })) ?? {
       status: 404,
       error: "recordings unavailable",
     };
+    if (out.streamed || res.destroyed) return;
+    if (res.headersSent) return res.destroy();
     if (!out.mp4) return json(res, out.status, { error: out.error, reason: out.reason });
-    res.writeHead(200, { "content-type": "video/mp4", "content-length": out.mp4.length });
+    res.writeHead(200, {
+      "content-type": "video/mp4",
+      "content-length": out.mp4.length,
+      ...(out.timing && { "server-timing": out.timing }),
+    });
     return res.end(out.mp4);
   }
 
-  return { lastScreen, eventImage, clip, recordings, recording };
+  return { lastScreen, eventImage, clip, recordings, recordingThumbnail, recording };
 }
